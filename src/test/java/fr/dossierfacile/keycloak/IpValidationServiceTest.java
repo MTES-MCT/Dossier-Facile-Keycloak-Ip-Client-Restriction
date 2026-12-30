@@ -3,8 +3,11 @@ package fr.dossierfacile.keycloak;
 import fr.dossierfacile.keycloak.executor.IpValidationService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DisplayName;
+import org.mockito.MockedStatic;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mockStatic;
 
+import java.net.InetAddress;
 import java.util.Arrays;
 import java.util.List;
 
@@ -102,6 +105,33 @@ class IpValidationServiceTest {
         assertTrue(IpValidationService.isValidIpAddress("::1"));
         assertTrue(IpValidationService.isValidIpAddress("2001:db8::1"));
         assertTrue(IpValidationService.isValidIpAddress("fe80::1"));
+    }
+
+    @Test
+    @DisplayName("Should refuse host names and anything else than a literal address")
+    void testHostNamesAreNotAddresses() {
+        for (String value : Arrays.asList("localhost", "example.com", "dead.beef", "1", "2130706433", "0x7f.0.0.1",
+                "192.168.1.01", "192.168.1.1:443", "[::1]", "fe80::1%eth0", "::ffff:192.168.1.1", "::ffff:c0a8:101",
+                ":", "1:2:3", "2001:db8::1::2")) {
+            assertFalse(IpValidationService.isValidIpAddress(value), value);
+        }
+
+        // "localhost" resolves to an address of this range.
+        assertFalse(IpValidationService.isIpInRanges("localhost", Arrays.asList("127.0.0.0/8")));
+        assertThrows(IllegalArgumentException.class, () -> IpValidationService.isIpInCidr("localhost", "127.0.0.0/8"));
+        assertThrows(IllegalArgumentException.class, () -> IpValidationService.isIpInCidr("127.0.0.1", "localhost/8"));
+    }
+
+    @Test
+    @DisplayName("Should never look up a host name")
+    void testHostNamesAreNotResolved() {
+        try (MockedStatic<InetAddress> inetAddress = mockStatic(InetAddress.class)) {
+            for (String value : Arrays.asList("localhost", "example.com", "dead.beef", "2130706433")) {
+                assertFalse(IpValidationService.isValidIpAddress(value), value);
+                assertFalse(IpValidationService.isIpInRanges(value, Arrays.asList("127.0.0.0/8")), value);
+            }
+            inetAddress.verifyNoInteractions();
+        }
     }
 
     @Test

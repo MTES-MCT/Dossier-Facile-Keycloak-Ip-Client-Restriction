@@ -19,11 +19,18 @@ import java.util.List;
 public class IpWhitelistExecutor implements ClientPolicyExecutorProvider<ClientPolicyExecutorConfigurationRepresentation> {
     private static final Logger logger = LoggerFactory.getLogger(IpWhitelistExecutor.class);
     private final KeycloakSession session;
+    private final List<String> trustedProxies;
 
     private static final String ALLOWED_IP_RANGES_ATTR = "allowed.ip.ranges";
+    private static final String X_FORWARDED_FOR = "X-Forwarded-For";
 
-    public IpWhitelistExecutor(KeycloakSession session) {
+    /**
+     * @param session        The Keycloak session
+     * @param trustedProxies CIDR ranges of the proxies placed in front of the hosting router, may be empty
+     */
+    public IpWhitelistExecutor(KeycloakSession session, List<String> trustedProxies) {
         this.session = session;
+        this.trustedProxies = trustedProxies;
     }
 
     @Override
@@ -47,8 +54,8 @@ public class IpWhitelistExecutor implements ClientPolicyExecutorProvider<ClientP
 
         String remoteIp = getClientIpAddress(kc);
 
-        if (remoteIp == null || remoteIp.isEmpty()) {
-            logger.error("Could not determine client IP address");
+        if (remoteIp == null) {
+            logger.error("Could not determine client IP address for client ID: {}", client.getClientId());
             throw new ClientPolicyException("Access denied from IpWhitelistExecutor: Unable to determine client IP");
         }
 
@@ -68,7 +75,7 @@ public class IpWhitelistExecutor implements ClientPolicyExecutorProvider<ClientP
         if (isIpValid) {
             logger.info("Access granted from IpWhitelistExecutor for IP: {}", remoteIp);
         } else {
-            logger.error("Access denied from IpWhitelistExecutor for IP: {}", remoteIp);
+            logger.error("Access denied from IpWhitelistExecutor for IP: {}, client ID: {}", remoteIp, client.getClientId());
             throw new ClientPolicyException("Access denied from IpWhitelistExecutor", "invalid_client", Response.Status.FORBIDDEN);
         }
 
@@ -80,44 +87,40 @@ public class IpWhitelistExecutor implements ClientPolicyExecutorProvider<ClientP
     }
 
     /**
-     * Extract client IP address from the authentication context.
+     * Read the client IP address from X-Forwarded-For.
+     * <p>
+     * Each proxy appends the address that contacted it, so the last address comes from the
+     * hosting router. When that address is one of our trusted proxies, the caller contacted the
+     * proxy, which wrote the caller's address just before. The caller can write everything else
+     * in the header, as well as X-Real-IP.
      *
-     * @param context The client authentication context
-     * @return The client IP address or null if not found
+     * @param context The Keycloak context of the current request
+     * @return The client IP address, or null if it is missing or is not an IP address
      */
     private String getClientIpAddress(KeycloakContext context) {
-        try {
-            // Try to get IP from X-Forwarded-For header first (for load balancers/proxies)
-            String forwardedFor = context.getHttpRequest().getHttpHeaders().getHeaderString("X-Forwarded-For");
-            if (forwardedFor != null && !forwardedFor.trim().isEmpty()) {
-                // X-Forwarded-For can contain multiple IPs, take the first one
-                String clientIp = forwardedFor.split(",")[0].trim();
-                logger.debug("Client IP from X-Forwarded-For: {}", clientIp);
-                return clientIp;
-            }
-
-            // Try X-Real-IP header (alternative proxy header)
-            String realIp = context.getHttpRequest().getHttpHeaders().getHeaderString("X-Real-IP");
-            if (realIp != null && !realIp.trim().isEmpty()) {
-                logger.debug("Client IP from X-Real-IP: {}", realIp);
-                return realIp.trim();
-            }
-
-            // Fall back to remote address
-            String remoteAddr = context.getConnection().getRemoteAddr();
-            if (remoteAddr != null && !remoteAddr.trim().isEmpty()) {
-                logger.debug("Client IP from remote address: {}", remoteAddr);
-                return remoteAddr;
-            }
-
-            logger.warn("Could not determine client IP address from any source");
-            return null;
-
-        } catch (Exception e) {
-            logger.error("Error extracting client IP address", e);
+        List<String> headerLines = context.getHttpRequest().getHttpHeaders().getRequestHeader(X_FORWARDED_FOR);
+        if (headerLines == null || headerLines.isEmpty()) {
+            logger.warn("No {} header in the request", X_FORWARDED_FOR);
             return null;
         }
+
+        // A request can carry several X-Forwarded-For lines: together they form a single list.
+        // The -1 limit keeps empty entries, so that an empty last entry is refused.
+        String[] addresses = String.join(",", headerLines).split(",", -1);
+        int position = addresses.length - 1;
+        if (isTrustedProxy(addresses[position])) {
+            position--;
+        }
+
+        if (position < 0 || !IpValidationService.isValidIpAddress(addresses[position])) {
+            logger.warn("No valid client IP address in {}", X_FORWARDED_FOR);
+            return null;
+        }
+        return addresses[position].trim();
+    }
+
+    private boolean isTrustedProxy(String address) {
+        return !trustedProxies.isEmpty() && IpValidationService.isIpInRanges(address, trustedProxies);
     }
 
 }
-

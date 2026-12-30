@@ -3,6 +3,7 @@ package fr.dossierfacile.keycloak.executor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.List;
@@ -17,6 +18,14 @@ import java.util.regex.Pattern;
 public class IpValidationService {
 
     private static final Logger logger = LoggerFactory.getLogger(IpValidationService.class);
+
+    // Four decimal numbers from 0 to 255, without leading zeros
+    private static final Pattern IPV4_PATTERN = Pattern.compile(
+            "((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+    );
+
+    // Hexadecimal digits and at least one colon: excludes host names, ports, brackets and scope ids
+    private static final Pattern IPV6_CHARACTERS = Pattern.compile("[0-9a-fA-F]*:[0-9a-fA-F:]*");
 
     // Pattern for validating CIDR notation (e.g., 192.168.1.0/24)
     private static final Pattern CIDR_PATTERN = Pattern.compile(
@@ -46,7 +55,7 @@ public class IpValidationService {
 
         // Validate client IP format
         if (!isValidIpAddress(clientIp)) {
-            logger.warn("Invalid client IP format: {}", clientIp);
+            logger.warn("Invalid client IP format");
             return false;
         }
 
@@ -83,23 +92,27 @@ public class IpValidationService {
      * @param ip   The IP address to check
      * @param cidr The CIDR range (e.g., "192.168.1.0/24")
      * @return true if the IP is within the CIDR range
-     * @throws IllegalArgumentException if the CIDR notation is invalid
+     * @throws IllegalArgumentException if the IP is not a literal address or the CIDR notation is invalid
      */
     public static boolean isIpInCidr(String ip, String cidr) {
         if (ip == null || cidr == null) {
             throw new IllegalArgumentException("IP and CIDR cannot be null");
         }
 
-        String[] parts = cidr.split("/");
-        if (parts.length != 2) {
+        if (!isValidIpAddress(ip)) {
+            throw new IllegalArgumentException("Not a literal IP address");
+        }
+        if (!isValidCidrNotation(cidr)) {
             throw new IllegalArgumentException("Invalid CIDR format: " + cidr);
         }
+
+        String[] parts = cidr.trim().split("/");
 
         String networkAddress = parts[0];
         int prefixLength = Integer.parseInt(parts[1]);
 
         try {
-            InetAddress ipAddr = InetAddress.getByName(ip);
+            InetAddress ipAddr = InetAddress.getByName(ip.trim());
             InetAddress networkAddr = InetAddress.getByName(networkAddress);
 
             // Convert to byte arrays
@@ -138,49 +151,34 @@ public class IpValidationService {
     }
 
     /**
-     * Validate if a string is a valid IP address (IPv4 or IPv6).
+     * Validate if a string is a literal IP address (IPv4 or IPv6).
+     * <p>
+     * The format is checked before calling InetAddress.getByName, which would otherwise
+     * send a DNS query for a host name.
      *
      * @param ip The IP address string to validate
-     * @return true if the string is a valid IP address
+     * @return true if the string is a literal IP address
      */
     public static boolean isValidIpAddress(String ip) {
-        if (ip == null || ip.trim().isEmpty()) {
+        if (ip == null) {
             return false;
         }
 
         String trimmedIp = ip.trim();
+        if (IPV4_PATTERN.matcher(trimmedIp).matches()) {
+            return true;
+        }
+        if (!IPV6_CHARACTERS.matcher(trimmedIp).matches()) {
+            return false;
+        }
 
         try {
-            InetAddress addr = InetAddress.getByName(trimmedIp);
-            String resolvedAddress = addr.getHostAddress();
-
-            // For IPv4, ensure exact match to prevent cases like "192.168.1" being resolved to "192.168.0.1"
-            if (addr instanceof java.net.Inet4Address) {
-                return resolvedAddress.equals(trimmedIp);
-            }
-
-            // For IPv6, check if the input is a valid IPv6 format
-            // We need to handle normalization (e.g., "::1" -> "0:0:0:0:0:0:0:1")
-            if (addr instanceof java.net.Inet6Address) {
-                // Check if the input looks like a valid IPv6 address
-                return isIPv6Format(trimmedIp);
-            }
-
-            return false;
+            // Java never resolves a string that contains a colon: it is an IPv6 literal or an error.
+            // IPv4-mapped addresses come back as Inet4Address and are refused.
+            return InetAddress.getByName(trimmedIp) instanceof Inet6Address;
         } catch (UnknownHostException e) {
             return false;
         }
-    }
-
-    /**
-     * Check if a string looks like a valid IPv6 address format.
-     *
-     * @param ip The IP string to check
-     * @return true if it looks like IPv6
-     */
-    private static boolean isIPv6Format(String ip) {
-        // Basic IPv6 format check - contains colons and/or double colons
-        return ip.contains(":") && !ip.contains(".");
     }
 
     /**
