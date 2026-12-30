@@ -6,7 +6,7 @@ Ce projet implémente un ClientPolicyExecutor personnalisé pour Keycloak qui pe
 
 - **Validation d'adresses IP** : Vérifie que l'adresse IP du client est dans les plages autorisées
 - **Support des blocs CIDR** : Prend en charge la notation CIDR (ex: 192.168.1.0/24)
-- **Support des proxies** : Gère les en-têtes X-Forwarded-For et X-Real-IP
+- **Support des proxies** : Lit l'en-tête X-Forwarded-For par la fin et gère un proxy de confiance
 - **Configuration flexible** : Les plages IP sont configurées via les attributs du client
 - **Logging détaillé** : Fournit des logs pour le débogage et la surveillance
 
@@ -66,26 +66,46 @@ Le ClientPolicyExecutor utilise l'attribut `allowed.ip.ranges` du client pour d�
 
 ## Comportement
 
-- **Sans restriction** : Si aucun attribut `allowed.ip.ranges` n'est configuré, l'accès est autorisé
+- **Client hors policy** : Si le client ne remplit pas la condition de la policy (`has.ip.restriction` à `true`), l'extension n'est pas appelée et ne filtre rien
+- **Plages absentes** : Si la policy s'applique au client mais que `allowed.ip.ranges` est absent ou vide, l'accès est refusé. Il faut donc renseigner `allowed.ip.ranges` avant `has.ip.restriction`
 - **Avec restriction** : Seules les adresses IP dans les plages configurées sont autorisées
 - **Erreur d'IP** : Si l'adresse IP ne peut pas être déterminée, l'accès est refusé
 - **IP non autorisée** : Si l'adresse IP n'est pas dans les plages autorisées, l'accès est refusé
 
 ## Détection de l'adresse IP
 
-Le ClientPolicyExecutor tente de déterminer l'adresse IP du client dans l'ordre suivant :
+Chaque proxy ajoute à la fin de l'en-tête `X-Forwarded-For` l'adresse de celui qui l'a contacté. Le ClientPolicyExecutor lit donc cet en-tête par la fin :
 
-1. **X-Forwarded-For** : En-tête utilisé par les proxies/load balancers
-2. **X-Real-IP** : En-tête alternatif pour les proxies
-3. **Remote Address** : Adresse IP directe de la connexion
+1. Il prend la dernière adresse, ajoutée par le routeur de l'hébergeur
+2. Si cette adresse est celle d'un proxy de confiance (un pare-feu web par exemple), il prend celle juste avant, ajoutée par ce proxy
+
+Si la requête contient plusieurs en-têtes `X-Forwarded-For`, il les réunit dans l'ordre de réception. L'accès est refusé si l'en-tête est absent ou si la valeur retenue n'est pas une adresse IP. `X-Real-IP` et l'adresse de la connexion ne sont pas utilisés.
+
+### Proxies de confiance
+
+L'option `trusted-proxies` contient les adresses de sortie du proxy placé devant le routeur, en blocs CIDR IPv4 séparés par des virgules. Elle est vide par défaut. Elle se règle avec une variable d'environnement, lue au démarrage de Keycloak :
+
+```bash
+KC_SPI_CLIENT_POLICY_EXECUTOR__DF_IP_WHITELIST_CLIENT__TRUSTED_PROXIES=192.0.2.241/32,192.0.2.242/32
+```
+
+- S'il manque une adresse de sortie du proxy, les clients qui passent par elle sont refusés
+- Si un bloc est mal écrit, Keycloak ne démarre pas
+- Le proxy doit ajouter l'adresse de l'appelant à la fin de l'en-tête. Un seul proxy de confiance est pris en compte par requête
+
+### Limites
+
+- Sans proxy, par exemple en local, les clients soumis à la restriction sont refusés
+- Les plages sont en IPv4 : un client qui se connecte en IPv6 est refusé
 
 ## Logs
 
 Le ClientPolicyExecutor génère des logs détaillés pour le débogage :
 
-- **DEBUG** : Informations sur la validation des IP
-- **WARN** : Avertissements sur les IP non autorisées
-- **ERROR** : Erreurs lors de la validation
+- **DEBUG** : Détail de la validation (client, adresse IP, plages autorisées)
+- **INFO** : Accès autorisés et, au démarrage, liste des proxies de confiance (`Trusted proxies: [...]`)
+- **WARN** : En-tête `X-Forwarded-For` absent ou inutilisable, plage mal écrite
+- **ERROR** : Accès refusés, avec l'identifiant du client
 
 ## Tests
 
@@ -142,8 +162,10 @@ mvn clean package
 
 3. **Redémarrer Keycloak** pour charger le ClientPolicyExecutor
 
+Si un proxy de confiance est placé devant le routeur, régler l'option `trusted-proxies` (voir « Proxies de confiance ») **avant** de déployer le JAR. Sinon, les clients qui passent par ce proxy sont refusés. Après le redémarrage, vérifier que la ligne de log `Trusted proxies: [...]` contient toutes les plages. Une liste vide signifie que Keycloak n'a pas lu la variable d'environnement.
+
 ## Compatibilité
 
-- **Keycloak** : Version 22.0.5+
+- **Keycloak** : Testé avec les versions 26.7.2 et 26.8.4. La version 26.0 ignore la variable d'environnement de `trusted-proxies`
 - **Java** : Version 17+
 - **Maven** : Version 3.6+
